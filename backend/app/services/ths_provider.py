@@ -231,39 +231,62 @@ async def get_market_temperature(force_refresh: bool = False) -> dict[str, Any]:
     ths_ok = isinstance(idx_res, dict) and bool(indices)
     total_turnover_trillion = round((sh_turnover + sz_turnover) / 1e12, 3) if ths_ok else None
 
-    # Sanxiuzong volume regime classification (only when real A-share turnover was fetched)
+    # Sanxiuzong volume regime classification (with intraday full-day projection)
     regime = None
     if ths_ok and total_turnover_trillion is not None:
-        if total_turnover_trillion >= 2.0:
-            regime = {
-                "level": "ACTIVE",
-                "label": "主线活跃区（≥2.0万亿）",
-                "tone": "positive",
-                "tip": "散修宗量能线：成交额站稳2万亿以上，具备主线容错与趋势承载力。",
-            }
-        elif total_turnover_trillion >= 1.5:
+        from .sanxiuzong_signals import get_a_share_intraday_scale
+
+        t_scale, t_phase = get_a_share_intraday_scale()
+        if t_phase == "PRE_OPEN" and total_turnover_trillion < 0.2:
             regime = {
                 "level": "CHOPPY",
-                "label": "存量博弈区（1.5~2.0万亿）",
+                "label": "盘前集合竞价（待09:30开盘折算）",
                 "tone": "warning",
-                "tip": "散修宗量能线：跌破2万亿进入存量电风扇轮动，适合高抛低吸（渣男战法），不宜追高。",
+                "tip": "当前处于早盘集合竞价阶段，待连续竞价开盘后按交易时长实时折算全天量能。",
             }
         else:
-            regime = {
-                "level": "DANGER",
-                "label": "地量防御区（<1.5万亿）",
-                "tone": "danger",
-                "tip": "散修宗量能线：成交额低于1.5万亿极度危险/冷清区，严控仓位或空仓等待右侧放量。",
-            }
+            eff_tr = total_turnover_trillion * t_scale if t_phase == "INTRADAY" else total_turnover_trillion
+            proj_tag = f" · 盘中预计{eff_tr:.2f}万亿" if t_phase == "INTRADAY" else ""
+            if eff_tr >= 2.0:
+                regime = {
+                    "level": "ACTIVE",
+                    "label": f"主线活跃区（≥2.0万亿{proj_tag}）",
+                    "tone": "positive",
+                    "tip": "散修宗量能线：成交额站稳2万亿以上，具备主线容错与趋势承载力。",
+                }
+            elif eff_tr >= 1.5:
+                regime = {
+                    "level": "CHOPPY",
+                    "label": f"存量博弈区（1.5~2.0万亿{proj_tag}）",
+                    "tone": "warning",
+                    "tip": "散修宗量能线：跌破2万亿进入存量电风扇轮动，适合高抛低吸（渣男战法），不宜追高。",
+                }
+            else:
+                regime = {
+                    "level": "DANGER",
+                    "label": f"地量防御区（<1.5万亿{proj_tag}）",
+                    "tone": "danger",
+                    "tip": "散修宗量能线：成交额低于1.5万亿极度危险/冷清区，严控仓位或空仓等待右侧放量。",
+                }
 
     limit_stats = {}
     if isinstance(limit_res, dict):
+        raw_seal = limit_res.get("seal_rate")
+        lu_c = limit_res.get("limit_up_stock_count")
+        op_c = limit_res.get("open_stock_count")
+        tc_c = limit_res.get("touched_limit_up_stock_count")
+        has_limit_activity = any(isinstance(v, (int, float)) and v > 0 for v in (lu_c, op_c, tc_c))
+        seal_pct_val = (
+            round(float(raw_seal) * 100.0, 1)
+            if (raw_seal is not None and (float(raw_seal) > 0 or has_limit_activity))
+            else None
+        )
         limit_stats = {
             "trade_date": limit_res.get("trade_date"),
-            "limit_up_count": limit_res.get("limit_up_stock_count"),
-            "open_count": limit_res.get("open_stock_count"),
-            "touched_count": limit_res.get("touched_limit_up_stock_count"),
-            "seal_rate_pct": round(float(limit_res.get("seal_rate") or 0.0) * 100.0, 1),
+            "limit_up_count": lu_c,
+            "open_count": op_c,
+            "touched_count": tc_c,
+            "seal_rate_pct": seal_pct_val,
             "boards": limit_res.get("page_boards") or [],
         }
 

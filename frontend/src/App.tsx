@@ -255,6 +255,12 @@ export function App() {
               showToast('已新建投资账户');
             }}
             onToggleArchive={async (acc) => {
+              if (!acc.is_archived && (acc.position_count > 0 || Math.abs(acc.total_value_cny) > 1)) {
+                const ok = window.confirm(
+                  `账户「${acc.name}」当前仍有持仓或余额（约 ¥${acc.total_value_cny.toLocaleString('zh-CN')}）。归档后将从总资产与活跃持仓列表中隐藏，确认继续归档吗？`
+                );
+                if (!ok) return;
+              }
               await api.updateAccount(acc.id, { is_archived: !acc.is_archived });
               await loadAll();
               showToast(acc.is_archived ? `已恢复「${acc.name}」为活跃渠道` : `已归档「${acc.name}」`);
@@ -273,7 +279,9 @@ export function App() {
             onBadgeChange={(highlight, triggered) => setWatchBadge({ highlight, triggered })}
           />
         )}
-        {tab === 'analytics' && <AnalyticsTab data={data} transactions={transactions} />}
+        {tab === 'analytics' && (
+          <AnalyticsTab data={data} transactions={transactions} onRefreshDashboard={loadAll} />
+        )}
         {tab === 'research' && <ResearchTab data={data} onToast={showToast} />}
         {tab === 'settings' && (
           <SettingsTab

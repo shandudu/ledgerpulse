@@ -175,18 +175,24 @@ export const OverviewTab: React.FC<Props> = ({
                   ({holdingPct.toFixed(1)}%)
                 </span>
               </span>
-              {brokerCashCny > 0.01 && (
+              {Math.abs(brokerCashCny) > 0.01 && (
                 <>
                   <span>·</span>
                   <span>
                     账户可用现金{' '}
-                    <strong className="font-mono font-medium text-slate-700 tabular-nums dark:text-slate-200">
+                    <strong
+                      className={`font-mono font-medium tabular-nums ${
+                        brokerCashCny < 0
+                          ? 'text-rose-600 dark:text-rose-400'
+                          : 'text-slate-700 dark:text-slate-200'
+                      }`}
+                    >
                       {formatMoney(brokerCashCny / curDiv, settings.display_currency, settings.privacy_mode)}
                     </strong>
                   </span>
                 </>
               )}
-              {summary.non_invest_cny > 0.01 && (
+              {Math.abs(summary.non_invest_cny) > 0.01 && (
                 <>
                   <span>·</span>
                   <span>

@@ -16,6 +16,42 @@ export const SettingsTab: React.FC<Props> = ({ data, onUpdateSettings, onReload 
   const [importAccId, setImportAccId] = useState<number>(selectableAccounts[0]?.id || 0);
   const [importing, setImporting] = useState(false);
   const [importResult, setImportResult] = useState<string>('');
+  const [exportingBackup, setExportingBackup] = useState(false);
+  const [backupError, setBackupError] = useState<string>('');
+
+  const handleExportBackup = async () => {
+    setExportingBackup(true);
+    setBackupError('');
+    try {
+      const res = await fetch(api.backupExportUrl);
+      if (!res.ok) {
+        let detail = `备份导出失败 (HTTP ${res.status})`;
+        try {
+          const errJson = await res.json();
+          if (errJson?.detail) detail = String(errJson.detail);
+        } catch {
+          // ignore non-json body
+        }
+        throw new Error(detail);
+      }
+      const blob = await res.blob();
+      const cd = res.headers.get('content-disposition') || '';
+      const match = cd.match(/filename="?([^";]+)"?/i);
+      const filename = match?.[1] || `ledgerpulse-backup-${new Date().toISOString().slice(0, 10)}.zip`;
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = filename;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+    } catch (err: unknown) {
+      setBackupError(err instanceof Error ? err.message : '备份导出失败');
+    } finally {
+      setExportingBackup(false);
+    }
+  };
 
   const handleFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -192,14 +228,15 @@ export const SettingsTab: React.FC<Props> = ({ data, onUpdateSettings, onReload 
           </h2>
         </div>
         <div className="mt-3 flex flex-wrap gap-2">
-          <a
-            href={api.backupExportUrl}
-            download
-            className="flex min-h-[40px] items-center gap-1.5 rounded-xl border border-emerald-200 bg-emerald-50 px-3.5 text-xs font-semibold text-emerald-700 hover:bg-emerald-100 dark:border-emerald-500/30 dark:bg-emerald-500/15 dark:text-emerald-300 dark:hover:bg-emerald-500/25"
+          <button
+            type="button"
+            onClick={handleExportBackup}
+            disabled={exportingBackup}
+            className="flex min-h-[40px] items-center gap-1.5 rounded-xl border border-emerald-200 bg-emerald-50 px-3.5 text-xs font-semibold text-emerald-700 hover:bg-emerald-100 disabled:opacity-60 dark:border-emerald-500/30 dark:bg-emerald-500/15 dark:text-emerald-300 dark:hover:bg-emerald-500/25"
           >
             <Download className="h-3.5 w-3.5" />
-            一键导出全部账本备份 (.zip)
-          </a>
+            {exportingBackup ? '正在打包备份...' : '一键导出全部账本备份 (.zip)'}
+          </button>
           <button
             onClick={async () => {
               await api.resetDemo();
@@ -222,6 +259,11 @@ export const SettingsTab: React.FC<Props> = ({ data, onUpdateSettings, onReload 
             清空数据开始实盘
           </button>
         </div>
+        {backupError && (
+          <div className="mt-2 rounded-xl border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-700 dark:border-rose-500/30 dark:bg-rose-500/10 dark:text-rose-300">
+            {backupError}
+          </div>
+        )}
       </section>
     </div>
   );

@@ -454,6 +454,8 @@ async def api_market_temperature(force: bool = Query(False)) -> dict[str, Any]:
     try:
         fresh = await get_market_temperature(force_refresh=True)
         if _is_valid_market_temp(fresh):
+            if fresh.get("sanxiuzong_signals") is None and cached and cached.get("sanxiuzong_signals"):
+                fresh["sanxiuzong_signals"] = cached["sanxiuzong_signals"]
             fresh["from_cache"] = False
             _write_market_temp_cache(fresh)
             return fresh
@@ -659,19 +661,27 @@ async def _fetch_live_prices_for_watchlist(rows: list[dict[str, Any]]) -> dict[s
     return prices
 
 
-def _read_ledger_holdings_snapshot() -> tuple[dict[str, dict[str, Any]], dict[str, float]]:
-    """Read-only lookup of user's current holdings & custom annual_dividend from ledgerpulse.db."""
+def _read_ledger_holdings_snapshot() -> tuple[dict[str, dict[str, Any]], dict[str, float], dict[str, tuple[float, float]]]:
+    """Read-only lookup of user's current holdings, custom annual_dividend & live asset quotes from ledgerpulse.db."""
     held_map: dict[str, dict[str, Any]] = {}
     div_map: dict[str, float] = {}
+    asset_quote_map: dict[str, tuple[float, float]] = {}
     ledger_db = DATA_DIR / "ledgerpulse.db"
     if not ledger_db.exists():
-        return held_map, div_map
+        return held_map, div_map, asset_quote_map
     try:
-        lconn = sqlite3.connect(f"file:{ledger_db}?mode=ro", uri=True, timeout=5.0)
+        lconn = sqlite3.connect(f"file:{ledger_db.as_posix()}?mode=ro", uri=True, timeout=5.0)
         lconn.row_factory = sqlite3.Row
         try:
-            for ar in lconn.execute("SELECT symbol, annual_dividend FROM assets WHERE annual_dividend IS NOT NULL"):
-                div_map[_clean_symbol_digits(ar["symbol"])] = float(ar["annual_dividend"])
+            for ar in lconn.execute(
+                "SELECT symbol, last_price, price_change_pct, annual_dividend FROM assets"
+            ):
+                cs_a = _clean_symbol_digits(ar["symbol"])
+                if ar["annual_dividend"] is not None:
+                    div_map[cs_a] = float(ar["annual_dividend"])
+                a_lp = float(ar["last_price"] or 0.0)
+                if a_lp > 0:
+                    asset_quote_map[cs_a] = (a_lp, float(ar["price_change_pct"] or 0.0))
             rows = lconn.execute(
                 """
                 SELECT a.symbol, p.quantity, p.diluted_cost, p.avg_cost, a.last_price
@@ -701,7 +711,7 @@ def _read_ledger_holdings_snapshot() -> tuple[dict[str, dict[str, Any]], dict[st
             lconn.close()
     except Exception:
         pass
-    return held_map, div_map
+    return held_map, div_map, asset_quote_map
 
 
 @router.get("/watchlist")
@@ -769,15 +779,24 @@ async def get_watchlist(
     mkt_cached = _read_market_temp_cache() or {}
     sz_overall = ((mkt_cached.get("sanxiuzong_signals") or {}).get("overall")) or {}
     market_red_count = int(sz_overall.get("red_count") or 0)
-    held_map, div_map = _read_ledger_holdings_snapshot()
+    held_map, div_map, asset_quote_map = _read_ledger_holdings_snapshot()
 
     items = []
     triggered_count = 0
     highlight_count = 0
     latest_checked = None
     for r in raw_rows:
+        clean_s = _clean_symbol_digits(r["symbol"])
         lp = r.get("last_price")
         chg = r.get("last_change_pct")
+        # If ledgerpulse.db has a fresh quote (e.g. from Overview refresh), sync it when watch_alerts is older/empty
+        if not refresh and clean_s in asset_quote_map:
+            a_lp, a_chg = asset_quote_map[clean_s]
+            if not lp or lp <= 0 or clean_s in held_map:
+                lp = a_lp
+                chg = a_chg
+                r["last_price"] = lp
+                r["last_change_pct"] = chg
         if r.get("last_checked_at") and (not latest_checked or r["last_checked_at"] > latest_checked):
             latest_checked = r["last_checked_at"]
         target = float(r.get("target_price") or 0.0)
@@ -799,7 +818,6 @@ async def get_watchlist(
         except Exception:
             tech_dict = {}
 
-        clean_s = _clean_symbol_digits(r["symbol"])
         custom_div = div_map.get(clean_s)
         smart_tips, indicators, has_highlight = build_smart_watch_tips(
             row=r,

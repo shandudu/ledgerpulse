@@ -88,9 +88,12 @@ export interface PositionItem {
   take_profit_price?: number | null;
   thesis_note?: string | null;
   annual_dividend?: number | null;
+  custom_annual_dividend?: number | null;
   dividend_yield_pct?: number | null;
   est_annual_dividend_cny?: number;
   discipline_alert?: 'STOP_LOSS' | 'TAKE_PROFIT' | null;
+  account_include_in_total?: boolean;
+  account_is_archived?: boolean;
 }
 
 export interface NavHistoryPoint {
@@ -125,6 +128,7 @@ export interface RiskHealthData {
     fixed_income_pct: number;
     risk_equity_cny: number;
     risk_equity_pct: number;
+    receivable_excluded_cny?: number;
   };
   single_stock_count: number;
   max_single_name: string | null;
@@ -149,6 +153,7 @@ export interface RiskHealthData {
 export interface TurtleDividendItem {
   symbol: string;
   name: string;
+  currency?: string;
   source: string;
   last_price: number;
   annual_dividend: number;
@@ -159,6 +164,7 @@ export interface TurtleDividendItem {
   market_value_cny: number;
   est_annual_dividend_cny: number;
   target_price?: number | null;
+  direction?: string | null;
   gap_pct?: number | null;
   triggered?: boolean;
   status_tag?: string | null;

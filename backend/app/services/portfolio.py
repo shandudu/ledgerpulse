@@ -1,6 +1,8 @@
 import csv
 import hashlib
 import io
+import json
+import re
 from datetime import date, datetime
 from pathlib import Path
 import sqlite3
@@ -34,7 +36,8 @@ DEFAULT_ANNUAL_DIVIDENDS: dict[str, float] = {
 
 
 def _clean_symbol_digits(sym: str) -> str:
-    return (sym or "").strip().upper().split(".")[0]
+    base = (sym or "").strip().upper().split(".")[0]
+    return re.sub(r"^(SH|SZ|BJ)(?=\d{6}$)", "", base)
 
 
 def _classify_turtle_zone(yield_pct: float) -> tuple[str, str]:
@@ -468,6 +471,8 @@ def compute_portfolio_state(db: Session) -> dict:
     holdings_value_cny = 0.0
     broker_cash_cny = 0.0
     non_invest_cny = 0.0
+    cash_only_non_invest_cny = 0.0
+    receivable_cny = 0.0
     total_today_pnl_cny = 0.0
     total_unrealized_pnl_cny = 0.0
     total_realized_pnl_cny = 0.0
@@ -589,16 +594,27 @@ def compute_portfolio_state(db: Session) -> dict:
                     "take_profit_price": pos.take_profit_price,
                     "thesis_note": pos.thesis_note,
                     "annual_dividend": eff_div,
+                    "custom_annual_dividend": (
+                        round(float(asset.annual_dividend), 4)
+                        if asset.annual_dividend is not None
+                        else None
+                    ),
                     "dividend_yield_pct": div_yield_pct,
                     "est_annual_dividend_cny": est_annual_div_cny,
                     "discipline_alert": discipline_alert,
+                    "account_include_in_total": bool(acc.include_in_total),
+                    "account_is_archived": bool(acc.is_archived),
                 })
 
-        if acc.include_in_total:
+        if acc.include_in_total and not acc.is_archived:
             total_asset_cny += acc_market_cny
             total_today_pnl_cny += acc_today_pnl_cny
             if acc.account_type in NON_INVEST_TYPES:
                 non_invest_cny += acc_market_cny
+                if acc.account_type == "RECEIVABLE":
+                    receivable_cny += acc_market_cny
+                else:
+                    cash_only_non_invest_cny += acc_market_cny
             else:
                 invest_asset_cny += acc_market_cny
                 acc_idle_cash_cny = 0.0 if acc.tracking_mode == "SNAPSHOT" else (acc.cash_balance * acc_fx)
@@ -666,9 +682,14 @@ def compute_portfolio_state(db: Session) -> dict:
         for cur, val in sorted(currency_totals.items(), key=lambda x: x[1], reverse=True)
     ]
 
-    # Attach weight_pct to positions
+    # Attach weight_pct to positions (only active accounts included in total carry portfolio weight)
     for p in position_rows:
-        p["weight_pct"] = round((p["market_value_cny"] / total_asset_cny * 100.0) if total_asset_cny > 0 else 0.0, 2)
+        in_denom = p.get("account_include_in_total", True) and not p.get("account_is_archived", False)
+        p["weight_pct"] = (
+            round((p["market_value_cny"] / total_asset_cny * 100.0), 2)
+            if (in_denom and total_asset_cny > 0)
+            else 0.0
+        )
     position_rows.sort(key=lambda x: x["market_value_cny"], reverse=True)
 
     # Historical NAV curve
@@ -795,31 +816,62 @@ def compute_portfolio_state(db: Session) -> dict:
     historical_pnl.sort(key=lambda x: x["total_pnl_cny"], reverse=True)
 
     # ---- Risk Health (Three-Layer Safety Cushion + Position Discipline Checks) ----
-    included_acc_ids = {acc.id for acc in accounts if acc.include_in_total}
+    included_acc_ids = {acc.id for acc in accounts if acc.include_in_total and not acc.is_archived}
     included_positions = [p for p in position_rows if p["account_id"] in included_acc_ids]
+
+    fixed_income_codes = {
+        "511360", "511990", "511880", "511010", "511260", "511220", "511090",
+        "159972", "159816", "131810", "131800", "131801", "131805", "204001", "204007",
+    }
+    fixed_income_kws = ("债", "短融", "货币", "同业存单", "添益", "日利", "逆回购")
+
+    def _is_fixed_income_pos(pos_item: dict) -> bool:
+        if pos_item["asset_class"] == "CASH":
+            return True
+        if pos_item["asset_class"] in ("OTC_FUND", "ETF"):
+            cs = _clean_symbol_digits(pos_item["symbol"])
+            if cs in fixed_income_codes:
+                return True
+            if any(kw in (pos_item["name"] or "") for kw in fixed_income_kws):
+                return True
+        return False
 
     fixed_income_cny = sum(
         p["market_value_cny"]
         for p in included_positions
-        if p["asset_class"] == "OTC_FUND"
-        and any(kw in (p["name"] or "") for kw in ("债", "短融", "货币", "同业存单"))
+        if _is_fixed_income_pos(p)
     )
-    safety_cash_cny = non_invest_cny + broker_cash_cny
+    # Safety cushion strictly excludes illiquid external RECEIVABLE loans
+    raw_liquid_cash_cny = cash_only_non_invest_cny + broker_cash_cny
+    safety_cash_cny = max(0.0, raw_liquid_cash_cny)
     risk_equity_cny = max(0.0, holdings_value_cny - fixed_income_cny)
     denom_total = total_asset_cny if total_asset_cny > 0 else 1.0
+    layer_total = safety_cash_cny + fixed_income_cny + risk_equity_cny
 
-    # Group individual stock holdings by symbol
+    # Group individual stock holdings & cross-account position concentration by symbol
     single_stock_map: dict[str, dict] = {}
+    merged_pos_map: dict[str, dict] = {}
     for p in included_positions:
+        clean_s = _clean_symbol_digits(p["symbol"])
         if p["asset_class"] in ("A_STOCK", "HK_US"):
-            clean_s = _clean_symbol_digits(p["symbol"])
             entry = single_stock_map.setdefault(
                 clean_s, {"symbol": p["symbol"], "name": p["name"], "value_cny": 0.0}
             )
             entry["value_cny"] += p["market_value_cny"]
+        if not _is_fixed_income_pos(p):
+            m_entry = merged_pos_map.setdefault(
+                clean_s,
+                {
+                    "symbol": p["symbol"],
+                    "name": p["name"],
+                    "asset_class": p["asset_class"],
+                    "market_value_cny": 0.0,
+                },
+            )
+            m_entry["market_value_cny"] += p["market_value_cny"]
 
     single_stock_count = len(single_stock_map)
-    max_single_pos = max(included_positions, key=lambda x: x["market_value_cny"], default=None)
+    max_single_pos = max(merged_pos_map.values(), key=lambda x: x["market_value_cny"], default=None)
     max_single_weight_pct = (
         round((max_single_pos["market_value_cny"] / denom_total) * 100.0, 2)
         if max_single_pos
@@ -855,6 +907,13 @@ def compute_portfolio_state(db: Session) -> dict:
             ),
         })
 
+    if broker_cash_cny < -0.01:
+        risk_warnings.append({
+            "level": "danger",
+            "title": f"检测到账户负可用现金（¥{broker_cash_cny:,.2f}）",
+            "detail": "可能存在融资负债或买入扣减现金未同步入金，请核对账户现金余额并谨守散修宗“严禁杠杆”铁律。",
+        })
+
     if single_stock_count > 5:
         risk_warnings.append({
             "level": "warning",
@@ -863,24 +922,36 @@ def compute_portfolio_state(db: Session) -> dict:
         })
 
     if max_single_pos and max_single_weight_pct > 20.0:
+        is_fund = max_single_pos["asset_class"] in ("ETF", "OTC_FUND")
         risk_warnings.append({
             "level": "warning",
-            "title": f"单一标的占比偏高：{max_single_pos['name']} ({max_single_weight_pct:.1f}%)",
-            "detail": "单一标的超过总身家 20%，请核查其商业模式评级是否达到龟龟框架“顶级垄断”上限。",
+            "title": f"单一{'基金/ETF' if is_fund else '标的'}占比偏高：{max_single_pos['name']} ({max_single_weight_pct:.1f}%)",
+            "detail": (
+                "单一宽基/基金仓位超 20%，符合正面战场集中配置思路，注意结合估值分位定期再平衡。"
+                if is_fund
+                else "单一风险标的跨账户合计超过总身家 20%，请核查其商业模式评级是否达到龟龟框架“顶级垄断”上限。"
+            ),
         })
 
-    safety_pct = round((safety_cash_cny / denom_total) * 100.0, 1)
+    if layer_total > 0:
+        safety_pct = round((safety_cash_cny / layer_total) * 100.0, 1)
+        fixed_pct = round((fixed_income_cny / layer_total) * 100.0, 1)
+        equity_pct = round(max(0.0, 100.0 - safety_pct - fixed_pct), 1)
+    else:
+        safety_pct, fixed_pct, equity_pct = 0.0, 0.0, 0.0
+
+    excl_note = f"（已剔除不可随时应急变现的应收借款 ¥{receivable_cny:,.0f}）" if receivable_cny > 0.01 else ""
     if safety_pct < 15.0:
         risk_warnings.append({
             "level": "danger",
-            "title": f"安全现金垫偏薄（仅 {safety_pct:.1f}%）",
-            "detail": "建议保留至少 6 个月刚性生活费及应急流动性，避免极端行情被迫低位割肉。",
+            "title": f"安全现金垫偏薄（可支配占比 {safety_pct:.1f}%）",
+            "detail": f"建议保留至少 6 个月刚性生活费及应急流动性，避免极端行情被迫低位割肉{excl_note}。",
         })
     elif not risk_warnings:
         risk_warnings.append({
             "level": "positive",
             "title": "当前三层资金与仓位纪律健康",
-            "detail": f"安全现金层占比 {safety_pct:.1f}%，防御垫充足，暂未触发止损或超仓红线。",
+            "detail": f"安全现金层占可支配资产 {safety_pct:.1f}%{excl_note}，防御垫充足，暂未触发止损或超仓红线。",
         })
 
     risk_health = {
@@ -888,9 +959,10 @@ def compute_portfolio_state(db: Session) -> dict:
             "safety_cash_cny": round(safety_cash_cny, 2),
             "safety_cash_pct": safety_pct,
             "fixed_income_cny": round(fixed_income_cny, 2),
-            "fixed_income_pct": round((fixed_income_cny / denom_total) * 100.0, 1),
+            "fixed_income_pct": fixed_pct,
             "risk_equity_cny": round(risk_equity_cny, 2),
-            "risk_equity_pct": round((risk_equity_cny / denom_total) * 100.0, 1),
+            "risk_equity_pct": equity_pct,
+            "receivable_excluded_cny": round(receivable_cny, 2),
         },
         "single_stock_count": single_stock_count,
         "max_single_name": max_single_pos["name"] if max_single_pos else None,
@@ -901,6 +973,14 @@ def compute_portfolio_state(db: Session) -> dict:
 
     # ---- Turtle Dividend & Penetration Yield Dashboard ----
     turtle_items_by_sym: dict[str, dict] = {}
+    held_clean_symbols = {_clean_symbol_digits(p["symbol"]) for p in included_positions}
+    all_assets = db.query(Asset).all()
+    asset_by_clean_sym: dict[str, Asset] = {}
+    for a_obj in all_assets:
+        cs_key = _clean_symbol_digits(a_obj.symbol)
+        if cs_key not in asset_by_clean_sym or (a_obj.last_price and a_obj.last_price > 0):
+            asset_by_clean_sym[cs_key] = a_obj
+
     total_est_annual_div_cny = 0.0
     for p in included_positions:
         eff_div = p.get("annual_dividend")
@@ -921,6 +1001,7 @@ def compute_portfolio_state(db: Session) -> dict:
             turtle_items_by_sym[clean_s] = {
                 "symbol": clean_s,
                 "name": p["name"],
+                "currency": p["currency"],
                 "source": "持仓中",
                 "last_price": p["last_price"],
                 "annual_dividend": round(eff_div, 4),
@@ -932,15 +1013,39 @@ def compute_portfolio_state(db: Session) -> dict:
                 "est_annual_dividend_cny": round(p["est_annual_dividend_cny"], 2),
             }
 
-    # Also pull active watch_alerts from research.db (if present) for cross-tab penetration
+    # Also pull active watch_alerts from research.db (read-only) for cross-tab penetration
     watch_signals: list[dict] = []
-    watch_by_sym: dict[str, dict] = {}
+    turtle_watch_by_sym: dict[str, dict] = {}
+    fallback_watch_by_sym: dict[str, dict] = {}
     try:
         research_db_path = Path(__file__).resolve().parents[2] / "data" / "research.db"
         if research_db_path.exists():
-            rconn = sqlite3.connect(str(research_db_path), timeout=5.0)
+            rconn = sqlite3.connect(
+                f"file:{research_db_path.as_posix()}?mode=ro", uri=True, timeout=5.0
+            )
             rconn.row_factory = sqlite3.Row
             try:
+                # Build fresh price map from market_temp_cache indices + ledgerpulse.db assets
+                live_price_map: dict[str, float] = {}
+                try:
+                    crow = rconn.execute(
+                        "SELECT payload_json FROM market_temp_cache WHERE cache_key = 'global'"
+                    ).fetchone()
+                    if crow and crow["payload_json"]:
+                        mpayload = json.loads(crow["payload_json"])
+                        for k_list in ("indices", "hk_indices", "us_indices", "crypto_tickers"):
+                            for m_it in mpayload.get(k_list) or []:
+                                m_code = m_it.get("thscode") or m_it.get("symbol") or m_it.get("code") or ""
+                                m_lp = float(m_it.get("last_price") or m_it.get("price") or 0.0)
+                                if m_code and m_lp > 0:
+                                    live_price_map[_clean_symbol_digits(m_code)] = m_lp
+                except Exception:
+                    pass
+
+                for cs_key, a_obj in asset_by_clean_sym.items():
+                    if a_obj.last_price and a_obj.last_price > 0:
+                        live_price_map[cs_key] = float(a_obj.last_price)
+
                 rows = rconn.execute(
                     "SELECT id, symbol, name, school, direction, target_price, last_price, status_tag, note "
                     "FROM watch_alerts WHERE enabled = 1 ORDER BY id ASC"
@@ -948,20 +1053,23 @@ def compute_portfolio_state(db: Session) -> dict:
                 for wr in rows:
                     clean_s = _clean_symbol_digits(wr["symbol"])
                     tp = float(wr["target_price"] or 0.0)
-                    lp = float(wr["last_price"] or 0.0)
+                    fresh_lp = live_price_map.get(clean_s, 0.0)
+                    lp = fresh_lp if fresh_lp > 0 else float(wr["last_price"] or 0.0)
                     direction = (wr["direction"] or "BELOW").upper()
                     triggered = (
                         (lp > 0 and tp > 0 and lp <= tp)
                         if direction == "BELOW"
                         else (lp > 0 and tp > 0 and lp >= tp)
                     )
-                    gap_pct = round(((lp - tp) / tp) * 100.0, 2) if (lp > 0 and tp > 0) else None
+                    # Unified with research.py: distance from current price to target price
+                    gap_pct = round(((tp - lp) / lp) * 100.0, 2) if (lp > 0 and tp > 0) else None
+                    school_val = wr["school"] or ""
                     w_item = {
                         "id": wr["id"],
                         "symbol": wr["symbol"],
                         "clean_symbol": clean_s,
                         "name": wr["name"],
-                        "school": wr["school"] or "",
+                        "school": school_val,
                         "direction": direction,
                         "target_price": round(tp, 4),
                         "last_price": round(lp, 4) if lp > 0 else None,
@@ -971,16 +1079,38 @@ def compute_portfolio_state(db: Session) -> dict:
                         "note": wr["note"] or "",
                     }
                     watch_signals.append(w_item)
-                    watch_by_sym[clean_s] = w_item
+                    if school_val == "龟龟框架":
+                        turtle_watch_by_sym[clean_s] = w_item
+                    elif clean_s not in fallback_watch_by_sym:
+                        fallback_watch_by_sym[clean_s] = w_item
 
-                    if (wr["school"] or "") == "龟龟框架" and clean_s not in turtle_items_by_sym:
-                        ref_div = DEFAULT_ANNUAL_DIVIDENDS.get(clean_s)
-                        if ref_div and lp > 0:
+                    if (
+                        school_val == "龟龟框架"
+                        and clean_s not in turtle_items_by_sym
+                        and clean_s not in held_clean_symbols
+                    ):
+                        matched_asset = asset_by_clean_sym.get(clean_s)
+                        if matched_asset is not None and matched_asset.annual_dividend is not None:
+                            ref_div = float(matched_asset.annual_dividend)
+                        else:
+                            ref_div = DEFAULT_ANNUAL_DIVIDENDS.get(clean_s)
+                        raw_sym_u = (wr["symbol"] or "").strip().upper()
+                        inferred_cur = (
+                            matched_asset.currency
+                            if matched_asset is not None
+                            else (
+                                "HKD"
+                                if (raw_sym_u.endswith(".HK") or (clean_s.isdigit() and len(clean_s) == 5))
+                                else ("USD" if clean_s.isalpha() else "CNY")
+                            )
+                        )
+                        if ref_div and ref_div > 0 and lp > 0:
                             yp = round((ref_div / lp) * 100.0, 2)
                             z_label, z_tone = _classify_turtle_zone(yp)
                             turtle_items_by_sym[clean_s] = {
                                 "symbol": clean_s,
                                 "name": wr["name"],
+                                "currency": inferred_cur,
                                 "source": "龟龟观察",
                                 "last_price": round(lp, 4),
                                 "annual_dividend": round(ref_div, 4),
@@ -998,8 +1128,9 @@ def compute_portfolio_state(db: Session) -> dict:
 
     # Attach watch_alerts target price & buy status onto matching turtle_dividend items
     for sym_key, item in turtle_items_by_sym.items():
-        w = watch_by_sym.get(sym_key)
+        w = turtle_watch_by_sym.get(sym_key) or fallback_watch_by_sym.get(sym_key)
         item["target_price"] = w["target_price"] if w else None
+        item["direction"] = w["direction"] if w else None
         item["gap_pct"] = w["gap_pct"] if w else None
         item["triggered"] = w["triggered"] if w else False
         item["status_tag"] = w["status_tag"] if w else None

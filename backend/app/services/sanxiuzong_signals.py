@@ -1,10 +1,40 @@
 from __future__ import annotations
 
 import asyncio
+from datetime import datetime, timedelta, timezone
 from typing import Any, Optional
 import httpx
 
 TIMEOUT = 8.0
+_CN_TZ = timezone(timedelta(hours=8))
+
+
+def get_a_share_intraday_scale(
+    now_dt: Optional[datetime] = None, bar_date: Optional[str] = None
+) -> tuple[float, str]:
+    """Return (full_day_projection_scale, phase) for A-share intraday volume/turnover.
+
+    phase in {'CLOSED', 'PRE_OPEN', 'INTRADAY'}.
+    """
+    now_cn = now_dt.astimezone(_CN_TZ) if (now_dt and now_dt.tzinfo) else (now_dt or datetime.now(_CN_TZ))
+    today_str = now_cn.strftime("%Y-%m-%d")
+    if bar_date and bar_date != today_str:
+        return 1.0, "CLOSED"
+    if now_cn.weekday() >= 5:
+        return 1.0, "CLOSED"
+    mins = now_cn.hour * 60 + now_cn.minute
+    if 9 * 60 + 15 <= mins < 9 * 60 + 30:
+        return 1.0, "PRE_OPEN"
+    if mins < 9 * 60 + 30 or mins >= 15 * 60:
+        return 1.0, "CLOSED"
+    if mins <= 11 * 60 + 30:
+        elapsed = float(mins - (9 * 60 + 30))
+    elif mins < 13 * 60:
+        elapsed = 120.0
+    else:
+        elapsed = 120.0 + float(mins - 13 * 60)
+    safe_elapsed = max(15.0, min(240.0, elapsed))
+    return 240.0 / safe_elapsed, "INTRADAY"
 
 
 async def _fetch_tencent_kline(
@@ -97,6 +127,9 @@ def _scan_price_volume_patterns(name: str, bars: list[dict[str, Any]]) -> list[d
     b1 = bars[-2]
     b2 = bars[-3]
     avg_vol5 = sum(b["volume"] for b in bars[-6:-1]) / 5.0
+    vol_scale, vol_phase = get_a_share_intraday_scale(bar_date=b0.get("date"))
+    eff_b0_vol = b0["volume"] * vol_scale if vol_phase == "INTRADAY" else b0["volume"]
+    scale_tag = "（盘中折算）" if vol_phase == "INTRADAY" else ""
     prev_close = b1["close"] if b1["close"] > 0 else b0["open"]
     day_chg = ((b0["close"] - prev_close) / prev_close * 100.0) if prev_close > 0 else 0.0
     open_gap = ((b0["open"] - prev_close) / prev_close * 100.0) if prev_close > 0 else 0.0
@@ -122,22 +155,22 @@ def _scan_price_volume_patterns(name: str, bars: list[dict[str, Any]]) -> list[d
             }
         )
 
-    # 2. 放量大跌（跌幅 <= -1.2% 且量能 > 5日均量 1.2倍）
-    if day_chg <= -1.2 and avg_vol5 > 0 and b0["volume"] > avg_vol5 * 1.2:
+    # 2. 放量大跌（跌幅 <= -1.2% 且折算量能 > 5日均量 1.2倍）
+    if day_chg <= -1.2 and avg_vol5 > 0 and eff_b0_vol > avg_vol5 * 1.2:
         alerts.append(
             {
                 "level": "danger",
                 "label": f"{name} · 放量大跌 ({day_chg:.2f}%)",
-                "desc": f"成交量较5日均量放大 {(b0['volume']/avg_vol5 - 1)*100:.0f}%，防下跌中继",
+                "desc": f"量能较5日均量放大 {(eff_b0_vol/avg_vol5 - 1)*100:.0f}%{scale_tag}，防下跌中继",
             }
         )
-    # 3. 缩量上涨（涨幅 >= +0.5% 但量能 < 5日均量 0.85倍）
-    elif day_chg >= 0.5 and avg_vol5 > 0 and b0["volume"] < avg_vol5 * 0.85:
+    # 3. 缩量上涨（涨幅 >= +0.5% 但折算量能 < 5日均量 0.85倍）
+    elif day_chg >= 0.5 and avg_vol5 > 0 and eff_b0_vol < avg_vol5 * 0.85:
         alerts.append(
             {
                 "level": "warning",
                 "label": f"{name} · 缩量反弹 (+{day_chg:.2f}%)",
-                "desc": "缩量上涨缺乏增量承接，谨防B浪反抽后再度回落",
+                "desc": f"缩量上涨{scale_tag}缺乏增量承接，谨防B浪反抽后再度回落",
             }
         )
 
@@ -192,23 +225,37 @@ async def compute_sanxiuzong_signals(
     # ---- 1. 成交额生命线 ----
     sh_day = day_bars[0]
     vol_ratio_txt = ""
+    t_scale, t_phase = get_a_share_intraday_scale()
     if len(sh_day) >= 6:
         avg5_v = sum(b["volume"] for b in sh_day[-6:-1]) / 5.0
         if avg5_v > 0:
-            diff_pct = (sh_day[-1]["volume"] / avg5_v - 1.0) * 100.0
-            vol_ratio_txt = f"较5日均量 {diff_pct:+.1f}%"
+            sh_scale, sh_phase = get_a_share_intraday_scale(bar_date=sh_day[-1].get("date"))
+            eff_sh_vol = sh_day[-1]["volume"] * sh_scale if sh_phase == "INTRADAY" else sh_day[-1]["volume"]
+            diff_pct = (eff_sh_vol / avg5_v - 1.0) * 100.0
+            vol_ratio_txt = f"较5日均量 {diff_pct:+.1f}%" + (" (盘中折算)" if sh_phase == "INTRADAY" else "")
     if total_turnover_trillion is None:
         s1_tone, s1_badge, s1_val = "warning", "待刷新", "-- 万亿"
         s1_sum = "未获取到两市成交额，请点击实时刷新"
-    elif total_turnover_trillion >= 2.0:
-        s1_tone, s1_badge, s1_val = "positive", "主线牛市", f"{total_turnover_trillion:.3f} 万亿"
-        s1_sum = f"站稳 2 万亿生命线（{vol_ratio_txt or '量能充沛'}），主线趋势可积极参与"
-    elif total_turnover_trillion >= 1.5:
-        s1_tone, s1_badge, s1_val = "warning", "存量电风扇", f"{total_turnover_trillion:.3f} 万亿"
-        s1_sum = f"处于 1.5~2 万亿存量博弈区（{vol_ratio_txt or '轮动为主'}），高抛低吸绝不追高"
+    elif t_phase == "PRE_OPEN" and total_turnover_trillion < 0.2:
+        s1_tone, s1_badge, s1_val = "warning", "盘前竞价", f"{total_turnover_trillion:.3f} 万亿"
+        s1_sum = "当前处于早盘集合竞价阶段，待 09:30 连续竞价开盘后折算全天量能"
     else:
-        s1_tone, s1_badge, s1_val = "danger", "极度危险", f"{total_turnover_trillion:.3f} 万亿"
-        s1_sum = f"跌破 1.5 万亿生命线（{vol_ratio_txt or '流动性枯竭'}），严控仓位或空仓等右侧放量"
+        eff_turnover = total_turnover_trillion * t_scale if t_phase == "INTRADAY" else total_turnover_trillion
+        s1_val = (
+            f"{total_turnover_trillion:.2f} 万亿 (预计{eff_turnover:.2f})"
+            if t_phase == "INTRADAY"
+            else f"{total_turnover_trillion:.3f} 万亿"
+        )
+        proj_prefix = f"盘中折算全天约 {eff_turnover:.2f} 万亿，" if t_phase == "INTRADAY" else ""
+        if eff_turnover >= 2.0:
+            s1_tone, s1_badge = "positive", "主线牛市"
+            s1_sum = f"{proj_prefix}站稳 2 万亿生命线（{vol_ratio_txt or '量能充沛'}），主线趋势可积极参与"
+        elif eff_turnover >= 1.5:
+            s1_tone, s1_badge = "warning", "存量电风扇"
+            s1_sum = f"{proj_prefix}处于 1.5~2 万亿存量博弈区（{vol_ratio_txt or '轮动为主'}），高抛低吸绝不追高"
+        else:
+            s1_tone, s1_badge = "danger", "极度危险"
+            s1_sum = f"{proj_prefix}跌破 1.5 万亿生命线（{vol_ratio_txt or '流动性枯竭'}），严控仓位或空仓等右侧放量"
 
     signals.append(
         {
@@ -247,7 +294,10 @@ async def compute_sanxiuzong_signals(
             }
         )
 
-    if bear_cnt >= 2:
+    if not macd_details:
+        s2_tone, s2_badge = "warning", "数据待刷新"
+        s2_sum = "核心指数月线 K 线暂未获取到，请稍后点击实时刷新"
+    elif bear_cnt >= 2:
         s2_tone, s2_badge = "danger", f"{bear_cnt}/4 死叉走熊"
         s2_sum = "多指数月线 MACD 死叉且绿柱放大，属最高级别走熊警报，无法放量修复坚决防御"
     elif bear_cnt == 1:
@@ -266,14 +316,15 @@ async def compute_sanxiuzong_signals(
             "title": "2. 月线 MACD 定调",
             "tone": s2_tone,
             "badge": s2_badge,
-            "metric": f"{bull_cnt} 多 / {bear_cnt} 死叉",
+            "metric": f"{bull_cnt} 多 / {bear_cnt} 死叉" if macd_details else "待刷新",
             "summary": s2_sum,
             "rule": "宗主铁律：月线 MACD 死叉在 A 股历史上走熊概率极高，逃顶优先级高于一切。",
-            "details": macd_details,
+            "details": macd_details or [{"label": "核心指数月线", "value": "行情源连接超时，待刷新", "tone": "warning"}],
         }
     )
 
     # ---- 3. 量价结构与逃顶形态 ----
+    pv_data_ok = len(day_bars[0]) >= 6 or len(day_bars[2]) >= 6
     pv_alerts: list[dict[str, str]] = []
     pv_alerts.extend(_scan_price_volume_patterns("上证指数", day_bars[0]))
     pv_alerts.extend(_scan_price_volume_patterns("科创50", day_bars[2]))
@@ -292,7 +343,10 @@ async def compute_sanxiuzong_signals(
             )
 
     danger_pv = [a for a in pv_alerts if a["level"] == "danger"]
-    if danger_pv:
+    if not pv_data_ok:
+        s3_tone, s3_badge = "warning", "数据待刷新"
+        s3_sum = "日 K 线行情暂未获取到，无法校验量价逃顶形态，请稍后刷新"
+    elif danger_pv:
         s3_tone, s3_badge = "danger", f"触发 {len(danger_pv)} 项高危"
         s3_sum = danger_pv[0]["label"] + "：" + danger_pv[0]["desc"]
     elif pv_alerts:
@@ -308,14 +362,20 @@ async def compute_sanxiuzong_signals(
             "title": "3. 量价与逃顶形态",
             "tone": s3_tone,
             "badge": s3_badge,
-            "metric": f"{len(pv_alerts)} 条信号",
+            "metric": f"{len(pv_alerts)} 条信号" if pv_data_ok else "待刷新",
             "summary": s3_sum,
             "rule": "宗主铁律：放量大跌+缩量上涨=下跌中继；阳包阴次日阴包阳=逃命信号；拉银行护盘防掩护出货。",
             "details": [
                 {"label": a["label"], "value": a["desc"], "tone": a["level"]}
                 for a in pv_alerts
             ]
-            or [{"label": "形态扫描（上证/科创50/银行剪刀差）", "value": "当前结构正常", "tone": "positive"}],
+            or [
+                {
+                    "label": "形态扫描（上证/科创50/银行剪刀差）",
+                    "value": "当前结构正常" if pv_data_ok else "日线数据暂未获取，待刷新",
+                    "tone": "positive" if pv_data_ok else "warning",
+                }
+            ],
         }
     )
 
@@ -378,12 +438,20 @@ async def compute_sanxiuzong_signals(
                 }
             )
 
-    if macro_danger:
+    has_macro_core = (y10 is not None) or (len(nasdaq_bars) >= 60)
+    if not has_macro_core and not macro_details:
+        s4_tone, s4_badge = "warning", "数据待刷新"
+        s4_sum = "外围美债与美股均线数据暂未获取，请点击刷新核验流动性状态"
+    elif macro_danger:
         s4_tone, s4_badge = "danger", "流动性警报"
         s4_sum = "触发宏观红线（美债破5%或黄金BTC同步失血），全球风险资产严防抽水"
-    elif macro_warn:
-        s4_tone, s4_badge = "warning", "高位承压"
-        s4_sum = "美债偏高或美股跌破60日生命线，注意外围波动传导"
+    elif macro_warn or not has_macro_core:
+        s4_tone, s4_badge = "warning", "高位承压" if has_macro_core else "部分待刷新"
+        s4_sum = (
+            "美债偏高或美股跌破60日生命线，注意外围波动传导"
+            if has_macro_core
+            else "部分外围行情获取超时，请结合美债与纳指60日线审慎观察"
+        )
     else:
         s4_tone, s4_badge = "positive", "外围平稳"
         s4_sum = "美债低于警戒线、美股趋势健康，暂未出现美元流动性危机信号"
@@ -394,10 +462,10 @@ async def compute_sanxiuzong_signals(
             "title": "4. 宏观危机硬锚",
             "tone": s4_tone,
             "badge": s4_badge,
-            "metric": f"10Y {y10:.2f}%" if y10 is not None else "正常",
+            "metric": f"10Y {y10:.2f}%" if y10 is not None else ("正常" if has_macro_core else "待刷新"),
             "summary": s4_sum,
             "rule": "宗主铁律：10Y美债站稳5%是全球高估值追命红线；流动性危机前夜黄金与BTC会同步先跌。",
-            "details": macro_details,
+            "details": macro_details or [{"label": "外围宏观数据源", "value": "连接超时，待刷新", "tone": "warning"}],
         }
     )
 
@@ -473,11 +541,11 @@ async def compute_sanxiuzong_signals(
         if dd_pct > -4.0 and dev60 > 6.0:
             zone, z_tone = "高位拥挤", "warning"
             high_crowded += 1
+        elif dev60 < -3.0:
+            zone, z_tone = "弱势半山腰", "danger"
         elif dd_pct <= -15.0 or dev250 < -5.0:
             zone, z_tone = "低位出清区", "positive"
             low_cleared += 1
-        elif dev60 < -3.0:
-            zone, z_tone = "弱势半山腰", "danger"
         else:
             zone, z_tone = "中枢震荡", "neutral"
 
@@ -492,15 +560,18 @@ async def compute_sanxiuzong_signals(
             }
         )
 
-    if high_crowded >= 2:
+    if not pos_details:
+        s6_tone, s6_badge = "warning", "数据待刷新"
+        s6_sum = "核心指数日线位置数据暂未获取，请点击刷新"
+    elif high_crowded >= 2:
         s6_tone, s6_badge = "warning", "高位拥挤"
         s6_sum = "多指数逼近年度高点且偏离60日线较远，防范“利好落地即利空”"
     elif low_cleared >= 2:
         s6_tone, s6_badge = "positive", "低位价值区"
-        s6_sum = "多指数回撤充分，可结合地量冰点按10份闲钱分批左侧观察"
+        s6_sum = "多指数回撤充分且企稳于60日均线附近，可按10份闲钱分批观察"
     else:
         s6_tone, s6_badge = "warning", "中枢/半山腰"
-        s6_sum = f"多数指数处于震荡中枢或半山腰（{kc50_summary or '结构分化'}），不急于满仓梭哈"
+        s6_sum = f"多数指数处于震荡中枢或破位半山腰（{kc50_summary or '结构分化'}），不急于满仓接飞刀"
 
     signals.append(
         {

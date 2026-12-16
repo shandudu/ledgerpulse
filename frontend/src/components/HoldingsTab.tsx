@@ -19,6 +19,7 @@ import {
   TRACKING_MODE_LABELS,
   formatMoney,
   formatPct,
+  formatUnitPrice,
   pnlColorClass,
 } from '../utils/format';
 
@@ -56,28 +57,59 @@ export const HoldingsTab: React.FC<Props> = ({
   const [tpInput, setTpInput] = useState('');
   const [thesisInput, setThesisInput] = useState('');
   const [divInput, setDivInput] = useState('');
+  const [disciplineErr, setDisciplineErr] = useState<string | null>(null);
   const [savingDiscipline, setSavingDiscipline] = useState(false);
 
   const openDisciplineModal = (pos: PositionItem) => {
     setEditingDiscipline(pos);
+    setDisciplineErr(null);
     setSlInput(pos.stop_loss_price ? String(pos.stop_loss_price) : '');
     setTpInput(pos.take_profit_price ? String(pos.take_profit_price) : '');
     setThesisInput(pos.thesis_note || '');
-    setDivInput(pos.annual_dividend !== undefined && pos.annual_dividend !== null ? String(pos.annual_dividend) : '');
+    setDivInput(
+      pos.custom_annual_dividend !== undefined && pos.custom_annual_dividend !== null
+        ? String(pos.custom_annual_dividend)
+        : ''
+    );
   };
 
   const handleSaveDiscipline = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!editingDiscipline) return;
+    setDisciplineErr(null);
+
+    const slVal = slInput.trim() ? Number(slInput) : null;
+    const tpVal = tpInput.trim() ? Number(tpInput) : null;
+    const divVal = divInput.trim() ? Number(divInput) : null;
+
+    if (slVal !== null && (Number.isNaN(slVal) || slVal <= 0)) {
+      setDisciplineErr('失效止损价必须大于 0（留空表示不设）');
+      return;
+    }
+    if (tpVal !== null && (Number.isNaN(tpVal) || tpVal <= 0)) {
+      setDisciplineErr('高抛止盈价必须大于 0（留空表示不设）');
+      return;
+    }
+    if (slVal !== null && tpVal !== null && slVal >= tpVal) {
+      setDisciplineErr('失效止损价必须低于高抛止盈价');
+      return;
+    }
+    if (divVal !== null && (Number.isNaN(divVal) || divVal < 0)) {
+      setDisciplineErr('每股年分红不能为负数（填 0 表示停发分红，留空使用系统默认）');
+      return;
+    }
+
     setSavingDiscipline(true);
     try {
       await onSaveDiscipline(editingDiscipline.id, {
-        stop_loss_price: slInput.trim() ? Number(slInput) : null,
-        take_profit_price: tpInput.trim() ? Number(tpInput) : null,
+        stop_loss_price: slVal,
+        take_profit_price: tpVal,
         thesis_note: thesisInput.trim() || null,
-        annual_dividend: divInput.trim() ? Number(divInput) : null,
+        annual_dividend: divVal,
       });
       setEditingDiscipline(null);
+    } catch (err: unknown) {
+      setDisciplineErr(err instanceof Error ? err.message : '保存失败，请检查输入参数');
     } finally {
       setSavingDiscipline(false);
     }
@@ -171,6 +203,7 @@ export const HoldingsTab: React.FC<Props> = ({
 
   const filteredPositions = useMemo(() => {
     const list = positions.filter((p) => {
+      if (!showArchived && p.account_is_archived) return false;
       if (filter === 'ALL') return true;
       if (filter === 'FUND') return p.asset_class === 'ETF' || p.asset_class === 'OTC_FUND';
       if (filter === 'CRYPTO') return p.asset_class === 'CRYPTO_SPOT' || p.asset_class === 'CRYPTO_FUTURES';
@@ -194,7 +227,7 @@ export const HoldingsTab: React.FC<Props> = ({
       default:
         return arr.sort((a, b) => b.market_value_cny - a.market_value_cny);
     }
-  }, [positions, filter, posSort]);
+  }, [positions, filter, posSort, showArchived]);
 
   const handleAddAccount = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -425,7 +458,9 @@ export const HoldingsTab: React.FC<Props> = ({
                       交易纪律与分红设置 · {editingDiscipline.name}
                     </h3>
                     <p className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400">
-                      当前价 {editingDiscipline.last_price} · 成本 {editingDiscipline.display_cost}（留空表示不设）
+                      币种 {editingDiscipline.currency} · 当前价{' '}
+                      {formatUnitPrice(editingDiscipline.last_price, editingDiscipline.currency)} · 成本{' '}
+                      {formatUnitPrice(editingDiscipline.display_cost, editingDiscipline.currency)}（留空表示不设）
                     </p>
                   </div>
                   <button
@@ -437,13 +472,21 @@ export const HoldingsTab: React.FC<Props> = ({
                   </button>
                 </div>
 
+                {disciplineErr && (
+                  <div className="mt-3 rounded-xl border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-700 dark:border-rose-500/30 dark:bg-rose-500/10 dark:text-rose-300">
+                    {disciplineErr}
+                  </div>
+                )}
+
                 <div className="mt-4 grid grid-cols-2 gap-3">
                   <label className="block text-xs">
-                    <span className="font-medium text-rose-600 dark:text-rose-400">失效止损价</span>
+                    <span className="font-medium text-rose-600 dark:text-rose-400">
+                      失效止损价 ({editingDiscipline.currency})
+                    </span>
                     <input
                       type="number"
                       step="any"
-                      min="0"
+                      min="0.0001"
                       value={slInput}
                       onChange={(e) => setSlInput(e.target.value)}
                       placeholder="跌破则提醒止损"
@@ -451,11 +494,13 @@ export const HoldingsTab: React.FC<Props> = ({
                     />
                   </label>
                   <label className="block text-xs">
-                    <span className="font-medium text-emerald-600 dark:text-emerald-400">高抛止盈价</span>
+                    <span className="font-medium text-emerald-600 dark:text-emerald-400">
+                      高抛止盈价 ({editingDiscipline.currency})
+                    </span>
                     <input
                       type="number"
                       step="any"
-                      min="0"
+                      min="0.0001"
                       value={tpInput}
                       onChange={(e) => setTpInput(e.target.value)}
                       placeholder="突破则提醒高抛"
@@ -466,7 +511,7 @@ export const HoldingsTab: React.FC<Props> = ({
 
                 <label className="mt-3 block text-xs">
                   <span className="font-medium text-slate-700 dark:text-slate-200">
-                    参考每股年分红（用于龟龟穿透回报率）
+                    参考每股年分红 ({editingDiscipline.currency}，用于龟龟穿透回报率)
                   </span>
                   <input
                     type="number"
@@ -474,7 +519,11 @@ export const HoldingsTab: React.FC<Props> = ({
                     min="0"
                     value={divInput}
                     onChange={(e) => setDivInput(e.target.value)}
-                    placeholder="如 招商银行 2.00，留空使用系统默认"
+                    placeholder={
+                      editingDiscipline.annual_dividend && editingDiscipline.custom_annual_dividend == null
+                        ? `当前默认 ${editingDiscipline.annual_dividend}（留空沿用默认，填 0 表示停发）`
+                        : '如 2.00，留空使用系统默认，填 0 表示停发分红'
+                    }
                     className="mt-1 w-full rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 font-mono text-xs text-slate-900 outline-none focus:border-amber-400 dark:border-[#242E42] dark:bg-[#0E1320] dark:text-white"
                   />
                 </label>

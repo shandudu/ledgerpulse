@@ -17,6 +17,34 @@ export const TRACKING_MODE_LABELS: Record<string, string> = {
   LEDGER: 'L3 逐笔流水',
 };
 
+const CURRENCY_SYMBOL_MAP: Record<string, string> = {
+  CNY: '¥',
+  USD: '$',
+  HKD: 'HK$',
+  USDT: '₮',
+  USDC: '$',
+  BTC: '₿',
+};
+
+export function currencySymbol(currency: string = 'CNY'): string {
+  return CURRENCY_SYMBOL_MAP[currency] ?? `${currency} `;
+}
+
+export function formatUnitPrice(
+  val: number,
+  currency: string = 'CNY',
+  minDecimals: number = 2
+): string {
+  const sym = currencySymbol(currency);
+  const abs = Math.abs(val);
+  const sign = val < 0 ? '-' : '';
+  const maxDecimals = abs > 0 && abs < 2 ? Math.max(minDecimals, 4) : Math.max(minDecimals, 3);
+  return `${sign}${sym}${abs.toLocaleString('zh-CN', {
+    minimumFractionDigits: minDecimals,
+    maximumFractionDigits: maxDecimals,
+  })}`;
+}
+
 export function formatMoney(
   val: number,
   currency: string = 'CNY',
@@ -26,15 +54,7 @@ export function formatMoney(
   if (privacy) return '••••••';
   const sign = signed ? (val > 0 ? '+' : val < 0 ? '-' : '') : val < 0 ? '-' : '';
   const abs = Math.abs(val);
-  const symbolMap: Record<string, string> = {
-    CNY: '¥',
-    USD: '$',
-    HKD: 'HK$',
-    USDT: '₮',
-    USDC: '$',
-    BTC: '₿',
-  };
-  const sym = symbolMap[currency] ?? '';
+  const sym = CURRENCY_SYMBOL_MAP[currency] ?? '';
   if (currency === 'BTC') {
     return `${sign}${sym}${abs.toFixed(4)}`;
   }

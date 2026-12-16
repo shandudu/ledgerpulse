@@ -3,13 +3,15 @@ from contextlib import asynccontextmanager
 from datetime import datetime
 import io
 import json
+import os
 from pathlib import Path
 import sqlite3
 import tempfile
 import zipfile
 from fastapi import Depends, FastAPI, File, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import StreamingResponse
+from fastapi.responses import FileResponse, StreamingResponse
+from starlette.background import BackgroundTask
 from sqlalchemy import text
 from sqlalchemy.orm import Session, joinedload
 
@@ -435,6 +437,12 @@ def patch_position_discipline(
         if payload.take_profit_price is not None and payload.take_profit_price <= 0:
             raise HTTPException(status_code=400, detail="止盈价必须大于 0")
         pos.take_profit_price = payload.take_profit_price
+    if (
+        pos.stop_loss_price is not None
+        and pos.take_profit_price is not None
+        and pos.stop_loss_price >= pos.take_profit_price
+    ):
+        raise HTTPException(status_code=400, detail="失效止损价必须低于高抛止盈价")
     if "thesis_note" in fields:
         pos.thesis_note = (payload.thesis_note or "").strip() or None
     if "annual_dividend" in fields and pos.asset is not None:
@@ -453,45 +461,66 @@ def patch_position_discipline(
     }
 
 
-# ---- Consistent Online SQLite Backup Export ----
+# ---- Consistent Online SQLite Backup Export (Disk-Streamed, Low-Memory) ----
 @app.get("/api/backup/export")
 def export_local_backup():
     data_dir = Path(__file__).resolve().parents[1] / "data"
+    configured_db = Path(engine.url.database) if (engine.url.database and engine.url.database != ":memory:") else (data_dir / "ledgerpulse.db")
+    if not configured_db.is_absolute():
+        configured_db = (Path(__file__).resolve().parents[1] / configured_db).resolve()
+
     db_files = [
-        ("ledgerpulse.db", data_dir / "ledgerpulse.db"),
+        (configured_db.name, configured_db),
         ("research.db", data_dir / "research.db"),
     ]
     ts = datetime.now().strftime("%Y%m%d-%H%M%S")
-    buf = io.BytesIO()
+    fd, zip_tmp_str = tempfile.mkstemp(suffix=".zip", prefix=f"ledgerpulse-backup-{ts}-")
+    os.close(fd)
+    zip_tmp_path = Path(zip_tmp_str)
     included: list[dict] = []
 
-    with tempfile.TemporaryDirectory() as tmpdir:
-        tmp_path = Path(tmpdir)
-        with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-            for arc_name, src_path in db_files:
-                if not src_path.exists():
-                    continue
-                dst_path = tmp_path / arc_name
-                src_conn = sqlite3.connect(str(src_path), timeout=30.0)
-                dst_conn = sqlite3.connect(str(dst_path))
-                try:
-                    src_conn.backup(dst_conn)
-                finally:
-                    dst_conn.close()
-                    src_conn.close()
-                zf.write(dst_path, arcname=arc_name)
-                included.append({"file": arc_name, "bytes": dst_path.stat().st_size})
-            manifest = {
-                "app": settings.app_name,
-                "exported_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-                "files": included,
-            }
-            zf.writestr("backup_manifest.json", json.dumps(manifest, ensure_ascii=False, indent=2))
+    try:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_path = Path(tmpdir)
+            with zipfile.ZipFile(zip_tmp_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+                seen_arcs: set[str] = set()
+                for arc_name, src_path in db_files:
+                    if arc_name in seen_arcs or not src_path.exists():
+                        continue
+                    seen_arcs.add(arc_name)
+                    dst_path = tmp_path / arc_name
+                    src_conn = sqlite3.connect(str(src_path), timeout=30.0)
+                    dst_conn = sqlite3.connect(str(dst_path))
+                    try:
+                        src_conn.backup(dst_conn)
+                    finally:
+                        dst_conn.close()
+                        src_conn.close()
+                    size_bytes = dst_path.stat().st_size
+                    zf.write(dst_path, arcname=arc_name)
+                    included.append({"file": arc_name, "bytes": size_bytes})
+                    try:
+                        os.remove(dst_path)
+                    except OSError:
+                        pass
+                manifest = {
+                    "app": settings.app_name,
+                    "exported_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                    "files": included,
+                }
+                zf.writestr("backup_manifest.json", json.dumps(manifest, ensure_ascii=False, indent=2))
+    except Exception:
+        if zip_tmp_path.exists():
+            try:
+                os.remove(zip_tmp_path)
+            except OSError:
+                pass
+        raise
 
-    buf.seek(0)
     filename = f"ledgerpulse-backup-{ts}.zip"
-    return StreamingResponse(
-        buf,
+    return FileResponse(
+        path=str(zip_tmp_path),
         media_type="application/zip",
-        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+        filename=filename,
+        background=BackgroundTask(os.remove, str(zip_tmp_path)),
     )

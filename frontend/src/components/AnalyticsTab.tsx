@@ -2,12 +2,15 @@ import React, { useEffect, useState } from 'react';
 import { Activity, Award, ChevronDown, Clock, Compass, Flame, Globe2, History, RefreshCw, ShieldCheck, TrendingDown } from 'lucide-react';
 import { api } from '../api';
 import { DashboardData, TransactionItem } from '../types';
-import { formatMoney, formatPct, pnlColorClass } from '../utils/format';
+import { currencySymbol, formatMoney, formatPct, formatUnitPrice, pnlColorClass } from '../utils/format';
 
 interface Props {
   data: DashboardData;
   transactions: TransactionItem[];
+  onRefreshDashboard?: () => Promise<void>;
 }
+
+let lastSignalUpgradeTryAt = 0;
 
 const TX_LABELS: Record<string, string> = {
   BUY: '买入',
@@ -20,7 +23,7 @@ const TX_LABELS: Record<string, string> = {
   ADJUSTMENT: '平账校准',
 };
 
-export const AnalyticsTab: React.FC<Props> = ({ data, transactions }) => {
+export const AnalyticsTab: React.FC<Props> = ({ data, transactions, onRefreshDashboard }) => {
   const { positions, currency_exposure, settings, fx_rates, historical_pnl = [], risk_health, turtle_dividend, watch_signals = [] } = data;
   const [subTab, setSubTab] = useState<'market' | 'turtle_risk' | 'account'>('market');
   const [monthlyLivingCost, setMonthlyLivingCost] = useState<number>(3000);
@@ -47,9 +50,13 @@ export const AnalyticsTab: React.FC<Props> = ({ data, transactions }) => {
     try {
       const res = await api.getMarketTemperature(force);
       setMktTemp(res);
-      if (!force && res?.configured && !res.sanxiuzong_signals) {
+      if (!force && res?.configured && !res.sanxiuzong_signals && Date.now() - lastSignalUpgradeTryAt > 60_000) {
+        lastSignalUpgradeTryAt = Date.now();
         const upgraded = await api.getMarketTemperature(true);
         setMktTemp(upgraded);
+      }
+      if (force && onRefreshDashboard) {
+        await onRefreshDashboard();
       }
     } catch {
       // ignore if offline
@@ -62,7 +69,10 @@ export const AnalyticsTab: React.FC<Props> = ({ data, transactions }) => {
     loadTemp(false);
   }, []);
 
-  const sortedByPnl = [...positions].sort((a, b) => b.unrealized_pnl_cny - a.unrealized_pnl_cny);
+  const activeIncludedPositions = positions.filter(
+    (p) => p.account_include_in_total !== false && !p.account_is_archived
+  );
+  const sortedByPnl = [...activeIncludedPositions].sort((a, b) => b.unrealized_pnl_cny - a.unrealized_pnl_cny);
   const topWinners = sortedByPnl.filter((p) => p.unrealized_pnl_cny > 0).slice(0, 5);
   const topLosers = [...sortedByPnl].reverse().filter((p) => p.unrealized_pnl_cny < 0).slice(0, 5);
 
@@ -690,7 +700,9 @@ export const AnalyticsTab: React.FC<Props> = ({ data, transactions }) => {
                       {formatMoney(risk_health.layers.safety_cash_cny, 'CNY', settings.privacy_mode)}
                     </div>
                     <div className="mt-0.5 text-[10px] text-slate-400">
-                      约覆盖 {monthlyLivingCost > 0 ? (risk_health.layers.safety_cash_cny / monthlyLivingCost).toFixed(1) : '--'} 个月刚性生活费
+                      {settings.privacy_mode
+                        ? '约覆盖 ••• 个月刚性生活费'
+                        : `约覆盖 ${monthlyLivingCost > 0 ? (risk_health.layers.safety_cash_cny / monthlyLivingCost).toFixed(1) : '--'} 个月刚性生活费`}
                     </div>
                   </div>
 
@@ -790,7 +802,9 @@ export const AnalyticsTab: React.FC<Props> = ({ data, transactions }) => {
                 <div className="rounded-xl bg-slate-50 p-3 dark:bg-[#0E1320]">
                   <div className="text-[11px] text-slate-500 dark:text-slate-400">折合覆盖刚性生活费</div>
                   <div className="mt-1 font-mono text-base font-bold tabular-nums text-slate-900 dark:text-white">
-                    {monthlyLivingCost > 0
+                    {settings.privacy_mode
+                      ? '••• 个月/年'
+                      : monthlyLivingCost > 0
                       ? `${(turtle_dividend.total_est_annual_dividend_cny / monthlyLivingCost).toFixed(2)} 个月/年`
                       : '--'}
                   </div>
@@ -835,10 +849,10 @@ export const AnalyticsTab: React.FC<Props> = ({ data, transactions }) => {
                           <div className="font-mono text-[10px] text-slate-400">{it.symbol}</div>
                         </td>
                         <td className="py-2 px-2 text-right font-mono tabular-nums text-slate-700 dark:text-slate-200">
-                          ¥{it.last_price.toFixed(2)}
+                          {formatUnitPrice(it.last_price, it.currency || 'CNY', 2)}
                         </td>
                         <td className="py-2 px-2 text-right font-mono tabular-nums text-slate-600 dark:text-slate-300">
-                          ¥{it.annual_dividend.toFixed(3)}
+                          {formatUnitPrice(it.annual_dividend, it.currency || 'CNY', 3)}
                         </td>
                         <td className="py-2 px-2 text-right font-mono font-bold tabular-nums text-slate-900 dark:text-white">
                           {it.yield_pct.toFixed(2)}%
@@ -871,7 +885,9 @@ export const AnalyticsTab: React.FC<Props> = ({ data, transactions }) => {
                                 {it.triggered ? '🎯 已到目标价' : it.status_tag || '观察中'}
                               </span>
                               <span className="font-mono text-[10px] text-slate-400">
-                                目标 ≤¥{it.target_price}
+                                目标 {it.direction === 'ABOVE' ? '≥' : '≤'}
+                                {currencySymbol(it.currency || 'CNY')}
+                                {it.target_price}
                                 {it.gap_pct !== null && it.gap_pct !== undefined
                                   ? ` (${it.gap_pct > 0 ? `+${it.gap_pct}%` : `${it.gap_pct}%`})`
                                   : ''}
