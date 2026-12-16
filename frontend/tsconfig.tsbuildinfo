@@ -1,0 +1,1 @@
+{"root":["./src/app.tsx","./src/api.ts","./src/main.tsx","./src/types.ts","./src/components/analyticstab.tsx","./src/components/holdingstab.tsx","./src/components/overviewtab.tsx","./src/components/quickentrymodal.tsx","./src/components/researchtab.tsx","./src/components/settingstab.tsx","./src/components/watchlisttab.tsx","./src/utils/format.ts"],"version":"5.9.3"}

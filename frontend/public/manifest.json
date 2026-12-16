@@ -1,0 +1,10 @@
+{
+  "name": "LedgerPulse 资产脉搏",
+  "short_name": "资产脉搏",
+  "description": "A股、港美股、场内外基金与加密货币多资产投资记账",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#0B0F19",
+  "theme_color": "#0B0F19",
+  "orientation": "portrait"
+}
