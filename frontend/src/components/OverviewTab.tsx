@@ -162,8 +162,14 @@ export const OverviewTab: React.FC<Props> = ({
         {(() => {
           const holdingsCny = summary.holdings_value_cny ?? summary.invest_asset_cny;
           const brokerCashCny = summary.broker_cash_cny ?? 0;
+          const offMarketCashCny = summary.off_market_cash_cny ?? 0;
+          const receivableCny = summary.receivable_cny ?? 0;
+          const availableCashCny =
+            summary.available_cash_cny ?? brokerCashCny + offMarketCashCny;
           const holdingPct =
             summary.total_asset_cny > 0 ? (holdingsCny / summary.total_asset_cny) * 100 : 0;
+          const hasSplitCash =
+            summary.off_market_cash_cny !== undefined || summary.receivable_cny !== undefined;
           return (
             <div className="mt-2 flex flex-wrap items-center gap-x-2.5 gap-y-1 text-[11px] text-slate-500 dark:text-slate-400">
               <span>
@@ -175,32 +181,75 @@ export const OverviewTab: React.FC<Props> = ({
                   ({holdingPct.toFixed(1)}%)
                 </span>
               </span>
-              {Math.abs(brokerCashCny) > 0.01 && (
+              {hasSplitCash ? (
                 <>
-                  <span>·</span>
-                  <span>
-                    账户可用现金{' '}
-                    <strong
-                      className={`font-mono font-medium tabular-nums ${
-                        brokerCashCny < 0
-                          ? 'text-rose-600 dark:text-rose-400'
-                          : 'text-slate-700 dark:text-slate-200'
-                      }`}
-                    >
-                      {formatMoney(brokerCashCny / curDiv, settings.display_currency, settings.privacy_mode)}
-                    </strong>
-                  </span>
+                  {Math.abs(availableCashCny) > 0.01 && (
+                    <>
+                      <span>·</span>
+                      <span
+                        title={`证券可用 ${formatMoney(brokerCashCny / curDiv, settings.display_currency, settings.privacy_mode)} + 场外活钱 ${formatMoney(offMarketCashCny / curDiv, settings.display_currency, settings.privacy_mode)}（已剔除借出）`}
+                      >
+                        可用资金{' '}
+                        <strong
+                          className={`font-mono font-medium tabular-nums ${
+                            availableCashCny < 0
+                              ? 'text-rose-600 dark:text-rose-400'
+                              : 'text-emerald-700 dark:text-emerald-400'
+                          }`}
+                        >
+                          {formatMoney(availableCashCny / curDiv, settings.display_currency, settings.privacy_mode)}
+                        </strong>
+                        <span className="ml-1 text-[10px] text-slate-400">
+                          (券商{formatMoney(brokerCashCny / curDiv, settings.display_currency, settings.privacy_mode)}
+                          {Math.abs(offMarketCashCny) > 0.01
+                            ? `+活钱${formatMoney(offMarketCashCny / curDiv, settings.display_currency, settings.privacy_mode)}`
+                            : ''})
+                        </span>
+                      </span>
+                    </>
+                  )}
+                  {Math.abs(receivableCny) > 0.01 && (
+                    <>
+                      <span>·</span>
+                      <span>
+                        借出应收(非可用){' '}
+                        <strong className="font-mono font-medium text-slate-500 tabular-nums dark:text-slate-400">
+                          {formatMoney(receivableCny / curDiv, settings.display_currency, settings.privacy_mode)}
+                        </strong>
+                      </span>
+                    </>
+                  )}
                 </>
-              )}
-              {Math.abs(summary.non_invest_cny) > 0.01 && (
+              ) : (
                 <>
-                  <span>·</span>
-                  <span>
-                    场外现金/应收{' '}
-                    <strong className="font-mono font-medium text-slate-700 tabular-nums dark:text-slate-200">
-                      {formatMoney(summary.non_invest_cny / curDiv, settings.display_currency, settings.privacy_mode)}
-                    </strong>
-                  </span>
+                  {Math.abs(brokerCashCny) > 0.01 && (
+                    <>
+                      <span>·</span>
+                      <span>
+                        账户可用现金{' '}
+                        <strong
+                          className={`font-mono font-medium tabular-nums ${
+                            brokerCashCny < 0
+                              ? 'text-rose-600 dark:text-rose-400'
+                              : 'text-slate-700 dark:text-slate-200'
+                          }`}
+                        >
+                          {formatMoney(brokerCashCny / curDiv, settings.display_currency, settings.privacy_mode)}
+                        </strong>
+                      </span>
+                    </>
+                  )}
+                  {Math.abs(summary.non_invest_cny) > 0.01 && (
+                    <>
+                      <span>·</span>
+                      <span>
+                        场外现金/应收{' '}
+                        <strong className="font-mono font-medium text-slate-700 tabular-nums dark:text-slate-200">
+                          {formatMoney(summary.non_invest_cny / curDiv, settings.display_currency, settings.privacy_mode)}
+                        </strong>
+                      </span>
+                    </>
+                  )}
                 </>
               )}
             </div>

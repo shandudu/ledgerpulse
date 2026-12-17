@@ -32,6 +32,7 @@ DEFAULT_ANNUAL_DIVIDENDS: dict[str, float] = {
     "601939": 0.40,   # 建设银行
     "600519": 51.40,  # 贵州茅台
     "600377": 0.49,   # 宁沪高速
+    "601899": 0.92,   # 紫金矿业（含中期派息参考）
 }
 
 
@@ -1156,6 +1157,9 @@ def compute_portfolio_state(db: Session) -> dict:
             "invest_asset_cny": round(invest_asset_cny, 2),
             "holdings_value_cny": round(holdings_value_cny, 2),
             "broker_cash_cny": round(broker_cash_cny, 2),
+            "off_market_cash_cny": round(cash_only_non_invest_cny, 2),
+            "receivable_cny": round(receivable_cny, 2),
+            "available_cash_cny": round(broker_cash_cny + cash_only_non_invest_cny, 2),
             "non_invest_cny": round(non_invest_cny, 2),
             "total_asset_usd": round(total_asset_cny / fx_map.get("USD", 7.24), 2),
             "total_asset_btc": round(total_asset_cny / fx_map.get("BTC", 680000.0), 6),

@@ -703,6 +703,10 @@ export const AnalyticsTab: React.FC<Props> = ({ data, transactions, onRefreshDas
                       {settings.privacy_mode
                         ? '约覆盖 ••• 个月刚性生活费'
                         : `约覆盖 ${monthlyLivingCost > 0 ? (risk_health.layers.safety_cash_cny / monthlyLivingCost).toFixed(1) : '--'} 个月刚性生活费`}
+                      {!settings.privacy_mode &&
+                      (risk_health.layers.receivable_excluded_cny ?? 0) > 0.01
+                        ? ` · 已剔除借出 ${formatMoney(risk_health.layers.receivable_excluded_cny || 0, 'CNY', false)}`
+                        : ''}
                     </div>
                   </div>
 

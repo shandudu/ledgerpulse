@@ -3,6 +3,9 @@ export interface DashboardSummary {
   invest_asset_cny: number;
   holdings_value_cny?: number;
   broker_cash_cny?: number;
+  off_market_cash_cny?: number;
+  receivable_cny?: number;
+  available_cash_cny?: number;
   non_invest_cny: number;
   total_asset_usd: number;
   total_asset_btc: number;
