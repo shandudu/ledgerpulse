@@ -168,6 +168,10 @@ export const OverviewTab: React.FC<Props> = ({
             summary.available_cash_cny ?? brokerCashCny + offMarketCashCny;
           const holdingPct =
             summary.total_asset_cny > 0 ? (holdingsCny / summary.total_asset_cny) * 100 : 0;
+          const availableCashPct =
+            summary.total_asset_cny > 0 ? (availableCashCny / summary.total_asset_cny) * 100 : 0;
+          const receivablePct =
+            summary.total_asset_cny > 0 ? (receivableCny / summary.total_asset_cny) * 100 : 0;
           const hasSplitCash =
             summary.off_market_cash_cny !== undefined || summary.receivable_cny !== undefined;
           return (
@@ -199,11 +203,20 @@ export const OverviewTab: React.FC<Props> = ({
                         >
                           {formatMoney(availableCashCny / curDiv, settings.display_currency, settings.privacy_mode)}
                         </strong>
+                        <span
+                          className={`ml-1 font-mono text-[10px] ${
+                            availableCashCny < 0
+                              ? 'text-rose-500 dark:text-rose-400'
+                              : 'text-emerald-600/80 dark:text-emerald-400/80'
+                          }`}
+                        >
+                          ({availableCashPct.toFixed(1)}%)
+                        </span>
                         <span className="ml-1 text-[10px] text-slate-400">
-                          (券商{formatMoney(brokerCashCny / curDiv, settings.display_currency, settings.privacy_mode)}
+                          [券商{formatMoney(brokerCashCny / curDiv, settings.display_currency, settings.privacy_mode)}
                           {Math.abs(offMarketCashCny) > 0.01
                             ? `+活钱${formatMoney(offMarketCashCny / curDiv, settings.display_currency, settings.privacy_mode)}`
-                            : ''})
+                            : ''}]
                         </span>
                       </span>
                     </>
@@ -216,6 +229,9 @@ export const OverviewTab: React.FC<Props> = ({
                         <strong className="font-mono font-medium text-slate-500 tabular-nums dark:text-slate-400">
                           {formatMoney(receivableCny / curDiv, settings.display_currency, settings.privacy_mode)}
                         </strong>
+                        <span className="ml-1 font-mono text-[10px] text-slate-400">
+                          ({receivablePct.toFixed(1)}%)
+                        </span>
                       </span>
                     </>
                   )}
