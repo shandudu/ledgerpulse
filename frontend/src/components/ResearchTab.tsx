@@ -46,6 +46,7 @@ export const ResearchTab: React.FC<Props> = ({ data, onToast }) => {
     turtle: true,
     project: false,
   });
+  const [showAllDocGroups, setShowAllDocGroups] = useState(false);
   const [previewDoc, setPreviewDoc] = useState<{
     file_name: string;
     rel_path: string;
@@ -593,15 +594,26 @@ export const ResearchTab: React.FC<Props> = ({ data, onToast }) => {
             <div className="space-y-4 pt-2">
               {docGroups.length > 0 && (
                 <div className="space-y-2.5">
-                  <div className="flex items-center justify-between">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
                     <span className="text-[11px] font-semibold text-slate-600 dark:text-slate-300">
-                      项目文档按体系分类（点击任意文档可在线阅读）
+                      {showAllDocGroups
+                        ? '全部体系与项目文档（点击可在线阅读）'
+                        : `${school === 'sanxiuzong' ? '散修宗' : '史诗级韭菜 · 龟龟'}体系文档（点击可在线阅读）`}
                     </span>
-                    <span className="text-[10px] text-slate-400">
-                      共 {docGroups.reduce((sum, g) => sum + g.items.length, 0)} 份体系资料
-                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setShowAllDocGroups((v) => !v)}
+                      className="rounded-lg border border-slate-200 bg-slate-50 px-2 py-0.5 text-[10px] font-medium text-slate-500 transition hover:border-amber-400 hover:text-amber-600 dark:border-[#242E42] dark:bg-[#1B2335] dark:text-slate-400"
+                    >
+                      {showAllDocGroups ? '仅看当前体系' : '查看项目/全部文档'}
+                    </button>
                   </div>
-                  {[...docGroups]
+                  {docGroups
+                    .filter((grp) => {
+                      if (showAllDocGroups) return true;
+                      const targetKey = school === 'sanxiuzong' ? 'sanxiuzong' : 'turtle';
+                      return grp.key === targetKey;
+                    })
                     .sort((a, b) => {
                       const targetKey = school === 'sanxiuzong' ? 'sanxiuzong' : 'turtle';
                       if (a.key === targetKey) return -1;
