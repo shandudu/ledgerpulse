@@ -38,6 +38,21 @@ export const ResearchTab: React.FC<Props> = ({ data, onToast }) => {
   const [results, setResults] = useState<Awaited<ReturnType<typeof api.searchResearch>>['items']>([]);
   const [hasSearched, setHasSearched] = useState(false);
   const [recentDocs, setRecentDocs] = useState<Awaited<ReturnType<typeof api.getResearchDocuments>>['items']>([]);
+  const [docGroups, setDocGroups] = useState<
+    Awaited<ReturnType<typeof api.getResearchLibraryTree>>['groups']
+  >([]);
+  const [openGroupKeys, setOpenGroupKeys] = useState<Record<string, boolean>>({
+    sanxiuzong: true,
+    turtle: true,
+    project: false,
+  });
+  const [previewDoc, setPreviewDoc] = useState<{
+    file_name: string;
+    rel_path: string;
+    ext: string;
+    content: string;
+  } | null>(null);
+  const [loadingPreview, setLoadingPreview] = useState(false);
 
   // Add note state
   const [noteTitle, setNoteTitle] = useState('');
@@ -185,14 +200,30 @@ export const ResearchTab: React.FC<Props> = ({ data, onToast }) => {
 
   const loadOverviewAndDocs = useCallback(async () => {
     try {
-      const ov = await api.getResearchOverview();
+      const [ov, tree] = await Promise.all([
+        api.getResearchOverview(),
+        api.getResearchLibraryTree(),
+      ]);
       setOverview(ov);
+      setDocGroups(tree.groups);
     } catch (e) {
       console.error(e);
     } finally {
       setLoadingOverview(false);
     }
   }, []);
+
+  const openDocPreview = async (relPath: string) => {
+    setLoadingPreview(true);
+    try {
+      const res = await api.getResearchDocContent(relPath);
+      setPreviewDoc(res);
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : '文档读取失败');
+    } finally {
+      setLoadingPreview(false);
+    }
+  };
 
   useEffect(() => {
     loadOverviewAndDocs();
@@ -559,23 +590,161 @@ export const ResearchTab: React.FC<Props> = ({ data, onToast }) => {
               )}
             </div>
           ) : (
-            <div className="space-y-2 pt-2">
-              <div className="text-[11px] font-medium text-slate-500 dark:text-slate-400">最近沉淀的文字稿</div>
-              <div className="divide-y divide-slate-100 dark:divide-[#242E42]">
-                {recentDocs.map((doc) => (
-                  <div key={doc.id} className="flex items-center justify-between gap-3 py-2 text-xs">
-                    <div className="min-w-0">
-                      <div className="truncate font-medium text-slate-800 dark:text-slate-200">
-                        {doc.title || doc.file_name}
-                      </div>
-                      <div className="truncate text-[11px] text-slate-400">{doc.file_name}</div>
-                    </div>
-                    <div className="shrink-0 text-right font-mono text-[11px] text-slate-400">
-                      <div>{doc.source_date || '--'}</div>
-                      <div>{doc.chunk_count} 段</div>
-                    </div>
+            <div className="space-y-4 pt-2">
+              {docGroups.length > 0 && (
+                <div className="space-y-2.5">
+                  <div className="flex items-center justify-between">
+                    <span className="text-[11px] font-semibold text-slate-600 dark:text-slate-300">
+                      项目文档按体系分类（点击任意文档可在线阅读）
+                    </span>
+                    <span className="text-[10px] text-slate-400">
+                      共 {docGroups.reduce((sum, g) => sum + g.items.length, 0)} 份体系资料
+                    </span>
                   </div>
-                ))}
+                  {[...docGroups]
+                    .sort((a, b) => {
+                      const targetKey = school === 'sanxiuzong' ? 'sanxiuzong' : 'turtle';
+                      if (a.key === targetKey) return -1;
+                      if (b.key === targetKey) return 1;
+                      return 0;
+                    })
+                    .map((grp) => {
+                      const isOpen = !!openGroupKeys[grp.key];
+                      const isActiveSchool =
+                        (school === 'sanxiuzong' && grp.key === 'sanxiuzong') ||
+                        (school === 'turtle' && grp.key === 'turtle');
+                      return (
+                        <div
+                          key={grp.key}
+                          className={`rounded-xl border transition ${
+                            isActiveSchool
+                              ? 'border-amber-300/80 bg-amber-50/30 dark:border-amber-500/30 dark:bg-amber-500/5'
+                              : 'border-slate-200/80 bg-slate-50/50 dark:border-[#242E42] dark:bg-[#0E1320]'
+                          }`}
+                        >
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setOpenGroupKeys((prev) => ({ ...prev, [grp.key]: !prev[grp.key] }))
+                            }
+                            className="flex w-full items-center justify-between gap-2 px-3 py-2.5 text-left"
+                          >
+                            <div className="min-w-0">
+                              <div className="flex items-center gap-2">
+                                <span className="text-xs font-semibold text-slate-900 dark:text-white">
+                                  {grp.title}
+                                </span>
+                                {isActiveSchool && (
+                                  <span className="rounded bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-medium text-amber-700 dark:text-amber-300">
+                                    当前流派
+                                  </span>
+                                )}
+                                <span className="rounded-full bg-slate-200/80 px-1.5 py-0.5 font-mono text-[10px] text-slate-600 dark:bg-[#1B2335] dark:text-slate-300">
+                                  {grp.items.length}
+                                </span>
+                              </div>
+                              <div className="mt-0.5 truncate text-[11px] text-slate-500 dark:text-slate-400">
+                                {grp.subtitle}
+                              </div>
+                            </div>
+                            <span className="shrink-0 text-[11px] text-slate-400">
+                              {isOpen ? '收起 ▲' : '展开 ▼'}
+                            </span>
+                          </button>
+
+                          {isOpen && (
+                            <div className="divide-y divide-slate-100 border-t border-slate-200/60 px-3 dark:divide-[#1E273B] dark:border-[#242E42]">
+                              {grp.items.map((doc) => (
+                                <button
+                                  key={doc.rel_path}
+                                  type="button"
+                                  disabled={loadingPreview}
+                                  onClick={() => openDocPreview(doc.rel_path)}
+                                  className="flex w-full items-center justify-between gap-3 py-2 text-left text-xs transition hover:text-amber-600 dark:hover:text-amber-400"
+                                >
+                                  <div className="flex min-w-0 items-center gap-2">
+                                    <span
+                                      className={`shrink-0 rounded px-1.5 py-0.5 font-mono text-[10px] font-semibold uppercase ${
+                                        doc.ext === 'md'
+                                          ? 'bg-emerald-100 text-emerald-700 dark:bg-emerald-500/20 dark:text-emerald-300'
+                                          : doc.ext === 'pdf'
+                                          ? 'bg-rose-100 text-rose-700 dark:bg-rose-500/20 dark:text-rose-300'
+                                          : 'bg-sky-100 text-sky-700 dark:bg-sky-500/20 dark:text-sky-300'
+                                      }`}
+                                    >
+                                      {doc.ext}
+                                    </span>
+                                    <span className="truncate font-medium text-slate-800 dark:text-slate-200">
+                                      {doc.name}
+                                    </span>
+                                    {!doc.in_git && (
+                                      <span className="shrink-0 rounded bg-slate-200 px-1 py-0.5 text-[9px] text-slate-500 dark:bg-[#1B2335] dark:text-slate-400">
+                                        仅本地
+                                      </span>
+                                    )}
+                                  </div>
+                                  <span className="shrink-0 font-mono text-[10px] text-slate-400">
+                                    {doc.size_bytes >= 1024
+                                      ? `${(doc.size_bytes / 1024).toFixed(1)} KB`
+                                      : `${doc.size_bytes} B`}
+                                  </span>
+                                </button>
+                              ))}
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })}
+                </div>
+              )}
+
+              <div className="space-y-2">
+                <div className="text-[11px] font-medium text-slate-500 dark:text-slate-400">
+                  已入库切片索引（{schoolName}）
+                </div>
+                <div className="divide-y divide-slate-100 dark:divide-[#242E42]">
+                  {recentDocs.map((doc) => (
+                    <div key={doc.id} className="flex items-center justify-between gap-3 py-2 text-xs">
+                      <div className="min-w-0">
+                        <div className="truncate font-medium text-slate-800 dark:text-slate-200">
+                          {doc.title || doc.file_name}
+                        </div>
+                        <div className="truncate text-[11px] text-slate-400">{doc.file_name}</div>
+                      </div>
+                      <div className="shrink-0 text-right font-mono text-[11px] text-slate-400">
+                        <div>{doc.source_date || '--'}</div>
+                        <div>{doc.chunk_count} 段</div>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            </div>
+          )}
+
+          {previewDoc && (
+            <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 p-4 backdrop-blur-xs">
+              <div className="flex max-h-[85vh] w-full max-w-3xl flex-col rounded-2xl border border-slate-200 bg-white shadow-xl dark:border-[#242E42] dark:bg-[#131926]">
+                <div className="flex items-center justify-between gap-3 border-b border-slate-100 px-5 py-3.5 dark:border-[#242E42]">
+                  <div className="min-w-0">
+                    <div className="truncate text-sm font-semibold text-slate-900 dark:text-white">
+                      {previewDoc.file_name}
+                    </div>
+                    <div className="truncate font-mono text-[11px] text-slate-400">{previewDoc.rel_path}</div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setPreviewDoc(null)}
+                    className="rounded-lg p-1.5 text-slate-400 hover:bg-slate-100 hover:text-slate-700 dark:hover:bg-[#1B2335]"
+                  >
+                    <X className="h-4 w-4" />
+                  </button>
+                </div>
+                <div className="flex-1 overflow-y-auto px-5 py-4">
+                  <pre className="whitespace-pre-wrap font-sans text-xs leading-relaxed text-slate-700 dark:text-slate-200">
+                    {previewDoc.content}
+                  </pre>
+                </div>
               </div>
             </div>
           )}

@@ -115,6 +115,30 @@ export const api = {
       }[];
     }>(`/research/documents?${params.toString()}`);
   },
+  getResearchLibraryTree: () =>
+    request<{
+      groups: {
+        key: string;
+        title: string;
+        subtitle: string;
+        items: {
+          name: string;
+          file_name: string;
+          rel_path: string;
+          ext: string;
+          size_bytes: number;
+          group: string;
+          in_git: boolean;
+        }[];
+      }[];
+    }>('/research/library-tree'),
+  getResearchDocContent: (relPath: string) =>
+    request<{
+      rel_path: string;
+      file_name: string;
+      ext: string;
+      content: string;
+    }>(`/research/doc-content?rel_path=${encodeURIComponent(relPath)}`),
   createResearchNote: (payload: {
     title: string;
     content: string;

@@ -32,11 +32,61 @@ NOTES_DIR = PROJECT_ROOT / "knowledge" / "notes"
 TURTLE_DIR = PROJECT_ROOT / "research_kits" / "turtle"
 
 
+_WATCHLIST_INIT_DONE = False
+_BUILTIN_BOOTSTRAP_DONE = False
+
+
+def _bootstrap_builtin_knowledge_if_empty(db_path: Path) -> None:
+    """Auto-index repository built-in docs on fresh clone when research.db has 0 documents."""
+    global _BUILTIN_BOOTSTRAP_DONE
+    if _BUILTIN_BOOTSTRAP_DONE:
+        return
+    _BUILTIN_BOOTSTRAP_DONE = True
+    try:
+        conn = sqlite3.connect(str(db_path), timeout=15.0)
+        try:
+            doc_cnt = conn.execute(
+                "SELECT COUNT(*) FROM documents WHERE is_current = 1"
+            ).fetchone()[0]
+        finally:
+            conn.close()
+        if doc_cnt > 0:
+            return
+
+        # 1. Import Sanxiuzong core docs into library_id=1
+        sz_lib = knowledge.get_library(db_path, 1)
+        sz_id = sz_lib["id"] if sz_lib else None
+        for fname in ("sanxiuzong_philosophy.md", "sanxiuzong_analysis_rubric.md"):
+            fp = PROJECT_ROOT / "knowledge" / fname
+            if fp.exists():
+                knowledge.import_documents(db_path, fp, library_id=sz_id)
+
+        # 2. Ensure Turtle library exists and import turtle docs
+        libs = knowledge.list_libraries(db_path)
+        turtle_lib = next((l for l in libs if "史诗级韭菜" in l["name"] or "龟龟" in l["name"]), None)
+        if not turtle_lib:
+            turtle_lib = knowledge.create_library(
+                db_path,
+                "史诗级韭菜 · 龟龟",
+                "史诗级韭菜龟龟投资法与静态烟蒂体系原稿及总结",
+            )
+        t_id = turtle_lib["id"]
+        t_rubric = PROJECT_ROOT / "knowledge" / "turtle_analysis_rubric.md"
+        if t_rubric.exists():
+            knowledge.import_documents(db_path, t_rubric, library_id=t_id)
+        t_dir = PROJECT_ROOT / "knowledge" / "turtle_epic_leek"
+        if t_dir.exists():
+            knowledge.import_documents(db_path, t_dir, library_id=t_id)
+    except Exception:
+        pass
+
+
 def _ensure_research_db() -> Path:
     DATA_DIR.mkdir(parents=True, exist_ok=True)
     NOTES_DIR.mkdir(parents=True, exist_ok=True)
     if not RESEARCH_DB.exists():
         knowledge.init_database(RESEARCH_DB)
+    _bootstrap_builtin_knowledge_if_empty(RESEARCH_DB)
     return RESEARCH_DB
 
 
@@ -46,9 +96,6 @@ def _get_conn() -> sqlite3.Connection:
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA busy_timeout=30000")
     return conn
-
-
-_WATCHLIST_INIT_DONE = False
 
 
 class NoteCreateRequest(BaseModel):
@@ -163,6 +210,144 @@ def research_documents(
         return {"items": [dict(r) for r in rows]}
     finally:
         conn.close()
+
+
+@router.get("/library-tree")
+def research_library_tree() -> dict[str, Any]:
+    """Group all repository knowledge & system docs by investment framework."""
+    _ensure_research_db()
+
+    def _entry(p: Path, group_key: str, in_git: bool = True) -> dict[str, Any]:
+        rel = p.relative_to(PROJECT_ROOT).as_posix()
+        return {
+            "name": p.stem,
+            "file_name": p.name,
+            "rel_path": rel,
+            "ext": p.suffix.lower().lstrip("."),
+            "size_bytes": p.stat().st_size,
+            "group": group_key,
+            "in_git": in_git,
+        }
+
+    sanxiuzong_docs: list[dict[str, Any]] = []
+    for fname in ("sanxiuzong_philosophy.md", "sanxiuzong_analysis_rubric.md"):
+        fp = PROJECT_ROOT / "knowledge" / fname
+        if fp.exists():
+            sanxiuzong_docs.append(_entry(fp, "sanxiuzong", True))
+    if NOTES_DIR.exists():
+        for fp in sorted(NOTES_DIR.glob("*.md")):
+            sanxiuzong_docs.append(_entry(fp, "sanxiuzong", False))
+
+    turtle_docs: list[dict[str, Any]] = []
+    t_rubric = PROJECT_ROOT / "knowledge" / "turtle_analysis_rubric.md"
+    if t_rubric.exists():
+        turtle_docs.append(_entry(t_rubric, "turtle", True))
+    t_epic_dir = PROJECT_ROOT / "knowledge" / "turtle_epic_leek"
+    if t_epic_dir.exists():
+        for fp in sorted(t_epic_dir.iterdir()):
+            if fp.is_file() and fp.suffix.lower() in (".md", ".pdf", ".docx", ".txt"):
+                turtle_docs.append(_entry(fp, "turtle", True))
+    t_cig = TURTLE_DIR / "ciguttprepare"
+    if t_cig.exists():
+        for fp in sorted(t_cig.glob("*.md")):
+            turtle_docs.append(_entry(fp, "turtle", True))
+    t_prompts = TURTLE_DIR / "prompts"
+    if t_prompts.exists():
+        for fp in sorted(t_prompts.glob("*.md")):
+            turtle_docs.append(_entry(fp, "turtle", True))
+
+    project_docs: list[dict[str, Any]] = []
+    for fp in (
+        PROJECT_ROOT / "README.md",
+        PROJECT_ROOT / "PRD.md",
+        PROJECT_ROOT / "DESIGN_SYSTEM.md",
+        TURTLE_DIR / "README.md",
+    ):
+        if fp.exists():
+            project_docs.append(_entry(fp, "project", True))
+
+    groups = [
+        {
+            "key": "sanxiuzong",
+            "title": "散修宗体系",
+            "subtitle": "核心投资哲学、游击/主线分析标尺与本地笔记",
+            "items": sanxiuzong_docs,
+        },
+        {
+            "key": "turtle",
+            "title": "史诗级韭菜 · 龟龟与静态烟蒂体系",
+            "subtitle": "商业模式/穿透回报/仓位弹性差原稿、总结与 Prompt 工作流",
+            "items": turtle_docs,
+        },
+        {
+            "key": "project",
+            "title": "项目与架构文档",
+            "subtitle": "README、产品需求文档 (PRD) 与设计系统规范",
+            "items": project_docs,
+        },
+    ]
+    return {"groups": groups}
+
+
+@router.get("/doc-content")
+def research_doc_content(rel_path: str = Query(..., min_length=1)) -> dict[str, Any]:
+    """Read full text of a project doc (.md/.txt directly, or extracted chunks for .pdf/.docx)."""
+    target = (PROJECT_ROOT / rel_path).resolve()
+    allowed_roots = [
+        (PROJECT_ROOT / "knowledge").resolve(),
+        TURTLE_DIR.resolve(),
+    ]
+    allowed_root_files = {
+        (PROJECT_ROOT / "README.md").resolve(),
+        (PROJECT_ROOT / "PRD.md").resolve(),
+        (PROJECT_ROOT / "DESIGN_SYSTEM.md").resolve(),
+    }
+    in_allowed_dir = any(r in target.parents for r in allowed_roots)
+    if (not in_allowed_dir and target not in allowed_root_files) or not target.is_file():
+        raise HTTPException(status_code=403, detail="仅支持读取项目文档目录下的文件")
+
+    ext = target.suffix.lower()
+    if ext in (".md", ".txt"):
+        content = target.read_text(encoding="utf-8", errors="replace")
+        return {
+            "rel_path": target.relative_to(PROJECT_ROOT).as_posix(),
+            "file_name": target.name,
+            "ext": ext.lstrip("."),
+            "content": content,
+        }
+
+    # For PDF/DOCX, try reading extracted chunks from research.db, or parse on-demand
+    conn = _get_conn()
+    try:
+        row = conn.execute(
+            "SELECT id, title FROM documents WHERE is_current = 1 AND (source_path = ? OR file_name = ?) LIMIT 1",
+            (str(target), target.name),
+        ).fetchone()
+        if row:
+            chunks = conn.execute(
+                "SELECT content FROM chunks WHERE document_id = ? ORDER BY ordinal ASC",
+                (row["id"],),
+            ).fetchall()
+            if chunks:
+                return {
+                    "rel_path": target.relative_to(PROJECT_ROOT).as_posix(),
+                    "file_name": target.name,
+                    "ext": ext.lstrip("."),
+                    "content": "\n\n".join(c["content"] for c in chunks),
+                }
+    finally:
+        conn.close()
+
+    try:
+        extracted = knowledge.extract_document(target)
+        return {
+            "rel_path": target.relative_to(PROJECT_ROOT).as_posix(),
+            "file_name": target.name,
+            "ext": ext.lstrip("."),
+            "content": extracted.text,
+        }
+    except Exception as e:
+        raise HTTPException(status_code=422, detail=f"该文件暂不支持直接文本预览：{e}")
 
 
 @router.post("/notes")
